@@ -19,7 +19,7 @@ assert manifest['minimum_chrome_version'] == '116'
 archive_path = root / 'dist' / f"research-pocket-{manifest['version']}.zip"
 expected = {
     'research-pocket/' + file.relative_to(root).as_posix(): file.read_bytes()
-    for file in extension.rglob('*') if file.is_file()
+    for file in extension.rglob('*') if file.is_file() and file.name != 'AGENTS.md'
 }
 expected['research-pocket/START.html'] = (
     (extension / 'help.html').read_text(encoding='utf-8')
@@ -27,6 +27,7 @@ expected['research-pocket/START.html'] = (
 )
 with ZipFile(archive_path) as archive:
     assert archive.testzip() is None
+    assert not any(Path(name).name == 'AGENTS.md' for name in archive.namelist())
     assert set(archive.namelist()) == set(expected)
     for name, content in expected.items():
         assert archive.read(name) == content, name

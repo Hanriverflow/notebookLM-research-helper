@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "리서치 포켓",
-  "description": "유튜브 영상을 모으고, Gemini 노트북의 소스를 Markdown 파일로 저장하세요.",
-  "version": "1.1.0",
+  "description": "유튜브 영상을 모으고 NotebookLM 자료를 저장하거나, 다른 AI에서 리포트와 공유 페이지로 이어 쓰세요.",
+  "version": "1.2.0",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "scripting", "storage", "clipboardWrite"],
   "host_permissions": [
