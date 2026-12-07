@@ -259,6 +259,63 @@ test('standalone reviewed article needs no lookup; a failed linked opening does 
   linked.queryHook = null; await linked.click('open-ai-copy'); assert.equal(linked.get('reviewed-report').disabled, false);
 });
 
+for (const discovery of ['rejected', 'pending']) {
+  test(`${discovery} initial tab discovery cannot approve standalone copying; retry binds the active notebook`, async () => {
+    const initial = deferred();
+    const f = await panel({ queryHook: () => {
+      if (discovery === 'rejected') throw Error('Initial tab discovery failed');
+      return initial.promise;
+    } });
+    f.clipboard = 'Previous clipboard';
+    await f.click('tab-sources'); await f.click('open-ai-copy');
+    if (!f.get('ai-copy-editor').hidden) {
+      await f.click('purpose-page'); await f.change('reviewed-report', 'UNVERIFIED ARTICLE', 'input'); await f.click('copy-page');
+    }
+    assert.equal(f.clipboard, 'Previous clipboard');
+    assert.equal(f.get('ai-copy-editor').hidden, true);
+    assert.match(f.get('notice').textContent, /확인.*다시/);
+    f.queryHook = null; initial.resolve();
+    await f.click('refresh-context'); await f.click('open-ai-copy'); await f.click('purpose-page');
+    await f.change('reviewed-report', 'VERIFIED ARTICLE', 'input'); await f.click('copy-page');
+    assert.match(f.clipboard, /VERIFIED ARTICLE/);
+    assert.deepEqual(f.calls.map(({ name, tabId }) => [name, tabId]), Array(2).fill(['probeNotebookContext', 20]));
+  });
+}
+
+test('a failed rediscovery keeps an automatically unbound draft and clipboard until retry', async () => {
+  const f = await panel({ tabs: [] });
+  await f.click('tab-sources'); await f.click('open-ai-copy'); await f.click('purpose-page');
+  await f.change('reviewed-report', 'PRESERVED STANDALONE ARTICLE', 'input');
+  f.clipboard = 'Previous clipboard'; f.queryHook = () => { throw Error('Discovery unavailable'); };
+  await f.refresh(); await f.click('copy-page');
+  assert.equal(f.clipboard, 'Previous clipboard');
+  assert.equal(f.get('reviewed-report').value, 'PRESERVED STANDALONE ARTICLE');
+  assert.match(f.get('notice').textContent, /확인.*다시/);
+  f.queryHook = null; await f.click('refresh-context'); await f.click('copy-page');
+  assert.match(f.clipboard, /PRESERVED STANDALONE ARTICLE/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('explicitly choosing no notebook permits standalone copy despite failed rediscovery', async () => {
+  const f = await panel();
+  await f.change('notebook-target', '');
+  f.queryHook = () => { throw Error('Discovery unavailable'); };
+  await f.refresh(); await f.click('open-ai-copy'); await f.click('purpose-page');
+  await f.change('reviewed-report', 'EXPLICIT STANDALONE ARTICLE', 'input'); await f.click('copy-page');
+  assert.match(f.clipboard, /EXPLICIT STANDALONE ARTICLE/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('a nonnumeric explicit account shows the numeric limit and cannot authorize a linked draft or copy', async () => {
+  const f = await panel({ tabs: [{ id: 20, url: `${notebookUrl}?authuser=synthetic%40example.test`, active: true }] });
+  f.clipboard = 'Previous clipboard';
+  await f.click('open-ai-copy');
+  assert.equal(f.get('ai-copy-editor').hidden, true);
+  assert.equal(f.clipboard, 'Previous clipboard');
+  assert.match(f.get('notice').textContent, /1~2자리 숫자/);
+  assert.doesNotMatch(f.get('notice').textContent, /synthetic@example/);
+});
+
 test('same-URL reload during the probe postpones copy but preserves an unconfirmed draft', async () => {
   const f = await researchPanel();
   await f.click('purpose-page'); await f.change('reviewed-report', 'DRAFT DURING RELOAD', 'input');

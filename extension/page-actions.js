@@ -50,8 +50,11 @@ export function probeNotebookContext() {
   if (protocol !== 'https:' || !['notebook.google.com', 'notebooklm.google.com'].includes(hostname) || !notebookId) {
     return { error: '열려 있는 노트북을 확인하지 못했습니다.' };
   }
-  // Match readNotebook's account precedence without touching its RPC or authentication data.
+  // Follow readNotebook's precedence, but never return its raw, non-ordinal URL markers.
   const urlAuthuser = new URLSearchParams(search).get('authuser') || '';
+  if (urlAuthuser && !/^\d{1,2}$/.test(urlAuthuser)) {
+    return { error: '주소의 계정 표시는 1~2자리 숫자만 지원합니다. 계정 표시가 없거나 숫자 순번이 표시된 노트북 탭에서 다시 시도해 주세요.', code: 'UNSUPPORTED_ACCOUNT_MARKER' };
+  }
   const index = urlAuthuser || window.WIZ_global_data?.QrtxK;
   const authuser = typeof index === 'string' || typeof index === 'number' ? String(index) : '';
   if (!/^\d{1,2}$/.test(authuser)) return { error: '노트북 계정 순번을 확인하지 못했습니다.' };

@@ -42,6 +42,18 @@ test('local notebook probe matches extraction account precedence without reading
   }
 });
 
+test('local context will not return or fall back from raw account markers accepted by extraction', async () => {
+  for (const marker of ['synthetic@example.test', '123']) {
+    const f = fixture({ href: url.replace('authuser=1', `authuser=${encodeURIComponent(marker)}`), data: [['Notebook', []]] });
+    const legacy = await f.run({ operation: 'list' });
+    assert.equal(legacy.notebook.context.authuser, marker);
+    const result = vm.runInContext(`(${pageActions.probeNotebookContext})()`, f.ctx);
+    assert.equal(result.code, 'UNSUPPORTED_ACCOUNT_MARKER');
+    assert.doesNotMatch(JSON.stringify(result), /synthetic@example|123/);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
 test('notebook sources are parsed with per-source title, kind, URL and account context', async () => {
   const f = fixture({ data: [['My Notebook', [[['s1'], 'A video', [null, null, null, null, null, ['https://www.youtube.com/watch?v=abcdefghijk', null, 'Channel']]], [['s2'], 'Document', []]]]] });
   const result = await f.run({ operation: 'list' });

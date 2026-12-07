@@ -66,7 +66,7 @@ export async function panel(options = {}) {
   const document = createDocument(), shared = options.shared || backend(options.initial);
   let now = Date.now(), timerId = 0; const timers = new Map();
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
-  const f = { document, shared, calls: [], clipboard: '', tabs: options.tabs || [{ id: 20, active: true, url: notebookUrl, title: 'Notebook', windowId: 1 }], sourceCount: options.sourceCount ?? 2, omissions: options.omissions || [], script: null, queryHook: null, runtimeHook: null, created: [], errors: document.errors };
+  const f = { document, shared, calls: [], clipboard: '', tabs: options.tabs || [{ id: 20, active: true, url: notebookUrl, title: 'Notebook', windowId: 1 }], sourceCount: options.sourceCount ?? 2, omissions: options.omissions || [], script: null, queryHook: options.queryHook, runtimeHook: null, created: [], errors: document.errors };
   const listeners = { activated: new Set(), updated: new Set(), removed: new Set() };
   const event = set => ({ addListener: fn => set.add(fn), removeListener: fn => set.delete(fn) });
   const chrome = {
@@ -89,7 +89,9 @@ export async function panel(options = {}) {
     const tab = f.tabs.find(tab => tab.id === call.tabId), url = new URL(tab.url);
     const id = url.pathname.split('/').at(-1), urlAuthuser = url.searchParams.get('authuser') || '';
     const context = { origin: url.origin, notebookId: id, authuser: urlAuthuser || tab.account || '0', urlAuthuser };
-    if (call.name === 'probeNotebookContext') return context;
+    if (call.name === 'probeNotebookContext') return vm.runInNewContext(`(${pages.probeNotebookContext})()`, {
+      location: url, URLSearchParams, window: { WIZ_global_data: { QrtxK: tab.account || '0' } },
+    });
     return { notebook: { id, title: tab.title, url: tab.url, context }, sources: Array.from({ length: f.sourceCount }, (_, index) => ({ id: `s${index}`, title: `Source ${index}`, kind: '문서', url: '', channel: '' })), reportedCount: f.sourceCount + f.omissions.length, omissions: f.omissions };
   };
   const context = vm.createContext({ ...core, ...pages, connectVideos, connectTemplate, document, chrome: options.readonly ? undefined : chrome, navigator: { clipboard: { writeText: async text => { if (f.clipboardHook) await f.clipboardHook(); f.clipboard = text; } } }, URL, Blob, Date: ClockDate, console, structuredClone,

@@ -7,12 +7,13 @@ const $ = id => document.getElementById(id);
 const state = { videos: [], sources: [], notebook: null, notebookTabId: null, targetTabId: null, notebookTabs: [], tab: null, view: 'videos', job: null, undo: null, cooldowns: new Map() };
 const available = Boolean(globalThis.chrome?.runtime?.id);
 let library, cooldownTimer;
-let targetRoute = null, targetRevision = 0, refreshRevision = 0, targetPicked = false;
+let targetRoute = null, targetRevision = 0, refreshRevision = 0, confirmedRefresh, targetPicked = false;
 let draftBinding = null, copyNotebook = null, purpose = 'report', checkingCopy = false;
 let templateStore, templateLoading, savedTemplate = null, templateRevision = 0, templateDirty = false, writingTemplate = false;
 const changedContext = '노트북이나 계정이 바뀌었습니다. 이전 초안과 이어쓰기 자료 연결을 비웠습니다.';
 const changedDuringCheck = '확인 중에 대상 탭이 바뀌었거나 다시 로드되었습니다. 다시 시도해 주세요.';
 const unverifiedContext = '노트북과 계정을 확인하지 못했습니다. 해당 탭을 확인한 뒤 다시 시도해 주세요.';
+const undiscoveredContext = '대상 탭을 확인하지 못했습니다. ‘현재 탭 다시 확인’을 누른 뒤 다시 시도해 주세요.';
 
 function notify(message, error = false) {
   $('notice').textContent = message;
@@ -82,13 +83,19 @@ function renderNotebookChoices() {
 async function refreshContext() {
   if (!available) return;
   const refresh = ++refreshRevision;
-  const tabs = await chrome.tabs.query({ currentWindow: true });
+  let tabs;
+  try { tabs = await chrome.tabs.query({ currentWindow: true }); }
+  catch {
+    if (refresh !== refreshRevision) return;
+    throw new Error(undiscoveredContext);
+  }
   if (refresh !== refreshRevision) return;
   state.tab = tabs.find(tab => tab.active);
   state.notebookTabs = tabs.filter(tab => pageKind(tab.url) === 'notebook');
   if (!targetPicked && state.targetTabId === null && pageKind(state.tab?.url) === 'notebook') selectTarget(state.tab.id, state.tab.url);
   const target = tabs.find(tab => tab.id === state.targetTabId);
   if (target) trackTargetRoute(target.url);
+  confirmedRefresh = refresh;
   renderNotebookChoices();
   const kind = pageKind(state.tab?.url);
   const labels = { youtube: '유튜브에서 영상을 모을 수 있어요', notebook: '이 노트북에서 자료를 꺼낼 수 있어요', 'notebook-home': '자료가 있는 노트북을 열어 주세요', other: '유튜브 또는 노트북 탭을 열어 주세요' };
@@ -112,9 +119,9 @@ async function guardTab(tabId, expected, kind) {
     const error = new Error('선택한 탭의 페이지가 바뀌었거나 닫혔습니다. 목록을 다시 불러와 주세요.'); error.code = 'CONTEXT_CHANGED'; throw error;
   }
 }
-async function confirmCopyBinding(revision) {
+async function confirmLinkedCopyBinding(revision) {
   const tabId = state.targetTabId;
-  if (tabId === null) return { tabId, context: null };
+  if (tabId === null) return null;
   const currentTab = async () => {
     let tabs;
     try { tabs = await chrome.tabs.query({ currentWindow: true }); }
@@ -130,7 +137,11 @@ async function confirmCopyBinding(revision) {
   if (revision !== targetRevision) throw new Error(changedDuringCheck);
   let context;
   try { context = await runInTab(tabId, probeNotebookContext, {}, 'MAIN'); }
-  catch { throw new Error(revision === targetRevision ? unverifiedContext : changedDuringCheck); }
+  catch (error) {
+    if (revision !== targetRevision) throw new Error(changedDuringCheck);
+    if (error.code === 'UNSUPPORTED_ACCOUNT_MARKER') throw error;
+    throw new Error(unverifiedContext);
+  }
   await currentTab();
   if (revision !== targetRevision) throw new Error(changedDuringCheck);
   if (contextKey(context) !== targetRoute || typeof context.authuser !== 'string' || !/^\d{1,2}$/.test(context.authuser)) throw new Error(unverifiedContext);
@@ -320,10 +331,11 @@ async function withCopyBinding(action) {
   checkingCopy = true;
   const revision = targetRevision;
   try {
-    const binding = await confirmCopyBinding(revision);
+    const linked = await confirmLinkedCopyBinding(revision);
     if (revision !== targetRevision) throw new Error(changedDuringCheck);
     if (state.job) throw new Error('진행 중인 요청이 끝난 뒤 다시 시도해 주세요.');
-    await action(adoptCopyBinding(binding));
+    if (!linked && !targetPicked && confirmedRefresh !== refreshRevision) throw new Error(undiscoveredContext);
+    await action(adoptCopyBinding(linked ?? { tabId: null, context: null }));
   } finally { checkingCopy = false; }
 }
 async function openCopyEditor() {
