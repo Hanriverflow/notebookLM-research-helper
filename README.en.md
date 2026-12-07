@@ -108,6 +108,7 @@ The default outline is **one-line conclusion → comparison of claims by video �
 
 1. In **공유 페이지용**, paste a report you have reviewed. Blank text cannot be copied, but neither extracted text nor video links are required.
 2. Click **공유 페이지용 텍스트 복사** (Copy share-page text) for a request to draft one page, your pasted article, and any valid original links and titles from selected videos in the current notebook. Each video appears at most once. Captions, other source text, analysis notes, your template, and notebook details are not attached automatically.
+   Use standard watch links (`youtube.com/watch?v=…`) or short links (`youtu.be/…`). URLs in `/shorts/…` or `/live/…` form are not appended automatically.
 
 The article you paste is passed through unchanged. Check it for private information before sharing; the extension does not filter it. Copying is not publishing.
 
@@ -141,7 +142,7 @@ If copying or checking the notebook connection fails, the inputs are kept so you
 - Notebook text extraction relies on Google's private internal requests. If Google changes the service, it may stop working.
 - A YouTube video needs captions for its text to be available. Original video, image, and PDF files are not downloaded.
 - Auto-scrolling stops after 45 rounds and collects only what the page actually loaded, so you may end up with fewer videos than you aimed for.
-- The writing workflow added in 1.2.0 was checked with automated tests and a synthetic Chrome preview. Those checks did not include the installed extension or a signed-in session. See [VALIDATION.md](VALIDATION.md) (in Korean) for details.
+- The unpacked 1.2.0 release ZIP was loaded in an isolated Chromium profile to verify extension startup and article-only copy from the panel page. Both copy formats were checked with synthetic data. The toolbar-launched side panel in regular Chrome and Edge, the OS clipboard, and signed-in NotebookLM were not tested. See [VALIDATION.md](VALIDATION.md) (in Korean) for details.
 
 ## Feedback
 
