@@ -84,8 +84,22 @@ const privateContext = {
   notebook: { title: 'Private notebook', url: 'https://notebook.google.com/notebook/account-private' },
 };
 
+function assertLiteralReportBlock(report, heading, text, nextHeading = '') {
+  const marker = `${heading}\n\n`;
+  const offset = report.indexOf(marker);
+  assert.notEqual(offset, -1, heading);
+  const section = report.slice(offset + marker.length);
+  const opening = /^(`{3,}|~{3,})\n/.exec(section);
+  assert.ok(opening, `Expected a literal block after ${heading}`);
+  const [, fence] = opening;
+  assert.doesNotMatch(text, new RegExp(`^ {0,3}${fence}${fence[0]}*[\\t ]*$`, 'm'));
+  const block = `${fence}\n${text}\n${fence}`;
+  if (nextHeading) assert.ok(section.startsWith(`${block}\n\n${nextHeading}`), `Expected ${nextHeading} outside ${heading}`);
+  else assert.equal(section, block);
+}
+
 test('AI copies from one notebook keep report evidence separate from the reviewed page and canonical selected videos', () => {
-  const reviewedReport = '  Reviewed text referencing NotebookLM [8].\r\nAlready reviewed.  ';
+  const reviewedReport = '  Reviewed text referencing NotebookLM [8].\r\n```text\r\nAlready reviewed.  ';
   const report = composeReportCopy({ sources: sourcesForAi, ...privateContext });
   const videos = selectPageVideos(sourcesForAi);
   const page = composePageCopy({ reviewedReport, videos, sources: sourcesForAi, ...privateContext });
@@ -96,8 +110,8 @@ test('AI copies from one notebook keep report evidence separate from the reviewe
   ]);
   assert.match(report, /First video[^\n]*2026-11-01T00:00:00Z[^\n]*실패/);
   assert.match(report, /Selected article[^\n]*2026-11-03T00:00:00Z/);
-  assert.match(report, /^### \[S1\] First video\n\nPrivate transcript$/m);
-  assert.match(report, /^### \[S3\] Selected article\n\nArticle evidence$/m);
+  assertLiteralReportBlock(report, '### [S1] First video', 'Private transcript', '### [S3] Selected article');
+  assertLiteralReportBlock(report, '### [S3] Selected article', 'Article evidence');
   assert.doesNotMatch(report, /^### \[S[2456]\]/m);
   assert.match(report, /목록에서 확인하지 못한 소스: 2개/);
   assert.match(report, /https:\/\/example\.test\/article/);
@@ -111,8 +125,32 @@ test('AI copies from one notebook keep report evidence separate from the reviewe
   ];
   assert.deepEqual(videos, expectedVideos);
   assert.deepEqual([...page.matchAll(/^- (.+): (https:\S+)$/gm)].map(([, title, url]) => ({ title, url })), expectedVideos);
-  assert.ok(page.includes(reviewedReport));
+  assert.ok(page.includes(`## 검토한 리포트\n\n${reviewedReport}\n\n## 선택한 영상`));
   assert.doesNotMatch(page, /Private |Article evidence|Selected article|Unchecked |Duplicate video|Not a video source|Unverified original|Unparsed row|2026-11-|example\.test|youtu\.be|t=42|00000000000|11111111111/);
+});
+
+test('unclosed fences in the custom outline and notes cannot absorb later report sections', () => {
+  const template = '  Custom outline\r\n~~~markdown\r\n## A pasted heading  ';
+  const notes = 'Private notes\r\n  ````````\t\r\n## 출처 목록\r\nNotebookLM [8]  ';
+
+  const report = composeReportCopy({ sources: sourcesForAi, template, notes });
+
+  assertLiteralReportBlock(report, '## 선택한 양식', template, '## 분석 메모');
+  assertLiteralReportBlock(report, '## 분석 메모', notes, '## 출처 목록');
+  assert.match(report, /^## 출처별 본문$/m);
+});
+
+test('an unclosed source fence cannot absorb the next numbered evidence block', () => {
+  const first = '\r\n  ````````   \r\n### A copied heading\r\nSource text with trailing spaces  ';
+  const second = '~~~\nMore evidence\n';
+  const sources = [sourcesForAi[0], sourcesForAi[3]].map((source, index) => ({
+    ...source, lastSuccess: { ...source.lastSuccess, text: index === 0 ? first : second },
+  }));
+
+  const report = composeReportCopy({ sources });
+
+  assertLiteralReportBlock(report, '### [S1] First video', first, '### [S2] Selected article');
+  assertLiteralReportBlock(report, '### [S2] Selected article', second);
 });
 
 test('report eligibility rejects unchecked, blank, or absent successful bodies even with notes', () => {
