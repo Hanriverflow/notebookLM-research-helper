@@ -10,12 +10,16 @@ export function installMockChrome(host = window) {
   const key = 'research-pocket-qa-store';
   const read = () => JSON.parse(host.localStorage.getItem(key) || '{}');
   const publish = (before, after) => {
-    const changes = Object.fromEntries(Object.keys(after).filter(name => JSON.stringify(before[name]) !== JSON.stringify(after[name])).map(name => [name, { oldValue: before[name], newValue: after[name] }]));
+    const names = new Set([...Object.keys(before), ...Object.keys(after)]);
+    const changes = Object.fromEntries([...names].filter(name => JSON.stringify(before[name]) !== JSON.stringify(after[name])).map(name => [
+      name, Object.hasOwn(after, name) ? { oldValue: before[name], newValue: after[name] } : { oldValue: before[name] },
+    ]));
     changed.forEach(fn => fn(changes, 'local'));
   };
   const storage = {
     get: async () => structuredClone(read()),
     set: async value => { const before = read(), after = { ...before, ...value }; host.localStorage.setItem(key, JSON.stringify(after)); publish(before, after); },
+    remove: async name => { const before = read(), after = { ...before }; delete after[name]; host.localStorage.setItem(key, JSON.stringify(after)); publish(before, after); },
   };
   host.addEventListener('storage', change => { if (change.key === key) publish(JSON.parse(change.oldValue || '{}'), JSON.parse(change.newValue || '{}')); });
   const handler = createVideoCommandHandler(storage);
@@ -24,7 +28,19 @@ export function installMockChrome(host = window) {
     { url: 'https://www.youtube.com/watch?v=12345678901', title: '[테스트] 노트북으로 논문과 영상을 함께 읽기', channel: '테스트 채널 B' },
     { url: 'https://www.youtube.com/watch?v=ZYXWVUTSRQP', title: '[테스트] 출처가 남는 나만의 지식 보관함 만들기', channel: '테스트 채널 C' },
   ];
-  host.__qa = { calls: [], failSource: true, slow: false, sourceCount: 3, rateLimited: false, omissions: [], tabs: () => structuredClone(tabs), setTabs: value => { tabs = value; updated.forEach(fn => fn(0, { status: 'complete' })); } };
+  host.__qa = {
+    calls: [], account: '0', failProbe: false, failSource: true, slow: false, sourceCount: 3, rateLimited: false, omissions: [],
+    tabs: () => structuredClone(tabs),
+    setTabs: value => {
+      const before = tabs; tabs = structuredClone(value);
+      for (const tab of before) if (!tabs.some(current => current.id === tab.id)) removed.forEach(fn => fn(tab.id));
+      for (const tab of tabs) {
+        const previous = before.find(item => item.id === tab.id);
+        if (previous?.url !== tab.url) updated.forEach(fn => fn(tab.id, { url: tab.url }));
+      }
+      updated.forEach(fn => fn(0, { status: 'complete' }));
+    },
+  };
   host.chrome = {
     runtime: { id: 'qa-fixture', sendMessage: async message => {
       if (message.type !== 'video-command') return;
@@ -38,15 +54,18 @@ export function installMockChrome(host = window) {
       create: async ({ url }) => { tabs.forEach(tab => { tab.active = false; }); const tab = { id: Math.max(...tabs.map(t => t.id), 0) + 1, active: true, url, title: '새 탭' }; tabs.push(tab); activated.forEach(fn => fn({ tabId: tab.id })); return structuredClone(tab); },
       onActivated: event(activated), onUpdated: event(updated), onRemoved: event(removed),
     },
-    scripting: { executeScript: async ({ target, func, args }) => {
-      host.__qa.calls.push({ name: func.name, tabId: target.tabId, args });
+    scripting: { executeScript: async ({ target, func, args, world }) => {
+      host.__qa.calls.push({ name: func.name, tabId: target.tabId, args, world });
       await new Promise(resolve => setTimeout(resolve, host.__qa.slow ? 1200 : 180));
       const tab = tabs.find(t => t.id === target.tabId);
       if (!tab) return [{ result: { error: '탭이 닫혔습니다.', code: 'CONTEXT_CHANGED' } }];
+      const url = new URL(tab.url), urlAuthuser = url.searchParams.get('authuser') || '';
+      const current = { origin: url.origin, notebookId: url.pathname.match(/\/notebook\/([0-9a-f-]{36})(?:\/|$)/i)?.[1], urlAuthuser, authuser: urlAuthuser || host.__qa.account };
       let result;
       if (func.name === 'collectYouTube') result = args[0].route !== tab.url ? { error: '페이지가 바뀌었습니다.', code: 'CONTEXT_CHANGED' } : { videos, label: '검색 결과', single: true };
+      else if (func.name === 'probeNotebookContext') result = host.__qa.failProbe ? { error: '테스트용 계정 조회 실패' } : current;
       else if (host.__qa.rateLimited) result = { error: '요청이 많습니다. 잠시 후 다시 시도해 주세요.', code: 'RATE_LIMITED', retryAt: Date.now() + 30000 };
-      else if (args[0].operation === 'list') result = { notebook, sources: Array.from({ length: host.__qa.sourceCount }, (_, i) => ({ ...videos[i % videos.length], id: `s${i}`, kind: '유튜브' })), omissions: host.__qa.omissions, reportedCount: host.__qa.sourceCount + host.__qa.omissions.length };
+      else if (args[0].operation === 'list') result = { notebook: { id: current.notebookId, title: tab.title, url: tab.url, context: current }, sources: Array.from({ length: host.__qa.sourceCount }, (_, i) => ({ ...videos[i % videos.length], id: `s${i}`, kind: '유튜브' })), omissions: host.__qa.omissions, reportedCount: host.__qa.sourceCount + host.__qa.omissions.length };
       else if (args[0].sourceId === 's1' && host.__qa.failSource) result = { error: '테스트용 실패. 자막이 아직 준비되지 않았습니다.' };
       else result = { text: `테스트용 전사 본문 ${args[0].sourceId}\n\n2026\n\n자료의 출처를 남기고 서로 비교합니다.` };
       return [{ result }];

@@ -144,3 +144,216 @@ test('list rate limiting uses cooldown too and a repeated limit doubles the fall
   await f.advance(31000); assert.equal(f.get('load-sources').disabled, true);
   await f.advance(30000); assert.equal(f.get('load-sources').disabled, false); assert.equal(f.calls.length, 2);
 });
+
+async function researchPanel(options = {}) {
+  const f = await panel({ sourceCount: 4, omissions: [{ rowIndex: 4, title: 'Missing row', reason: 'Missing ID' }], ...options });
+  f.script = call => {
+    if (call.operation === 'text' && call.sourceId === 's2') return { error: 'Not available' };
+    const result = f.defaultResult(call);
+    if (call.operation === 'list') {
+      Object.assign(result.sources[0], { kind: '유튜브', ...video(1, 'Public Video') });
+      Object.assign(result.sources[1], { url: video(3).url, title: 'Private Document' });
+      Object.assign(result.sources[3], { kind: '유튜브', ...video(2, 'Unchecked Video') });
+    }
+    return result;
+  };
+  await f.click('load-sources'); await f.click('extract-sources');
+  const initial = f.script;
+  f.script = call => call.operation === 'text' && call.sourceId === 's1' ? { error: 'Refresh failed' } : initial(call);
+  await f.click('extract-sources');
+  await f.change(f.get('source-list').children[3].children[0], false);
+  await f.click('open-ai-copy');
+  return f;
+}
+
+test('report and page copy carry only their own inputs and selected eligible evidence', async () => {
+  const f = await researchPanel({ initial: { customTemplate: 'PRIVATE SAVED FORMAT', videos: [video(4, 'Global Video')] } });
+  const before = f.calls.length;
+  assert.equal(f.document.activeElement.id, 'analysis-notes');
+  await f.click('copy-report');
+  assert.match(f.clipboard, /한 줄 결론/); assert.doesNotMatch(f.clipboard, /## 분석 메모|PRIVATE SAVED FORMAT/);
+  assert.match(f.clipboard, /\[S1\] Public Video: 최신/); assert.match(f.clipboard, /\[S2\] Private Document: 이전/);
+  assert.match(f.clipboard, /\[S3\] Source 2: 본문 없음/); assert.match(f.clipboard, /확인하지 못한 소스: 1개/);
+  assert.match(f.clipboard, /### \[S1\] Public Video[\s\S]*Text s0/);
+  assert.match(f.clipboard, /### \[S2\] Private Document[\s\S]*Text s1/);
+  assert.doesNotMatch(f.clipboard, /Unchecked Video|Global Video|Text s3/);
+  await f.change('use-custom-template', true); await f.change('analysis-notes', 'PRIVATE DRAFT', 'input');
+  await f.click('copy-report'); assert.match(f.clipboard, /PRIVATE DRAFT/); assert.match(f.clipboard, /PRIVATE SAVED FORMAT/);
+  await f.click('purpose-page'); await f.change('reviewed-report', '  REVIEWED ARTICLE\n', 'input'); await f.click('copy-page');
+  assert.match(f.clipboard, /  REVIEWED ARTICLE\n/); assert.match(f.clipboard, /Public Video: https:\/\/www\.youtube\.com\/watch\?v=00000000001/);
+  assert.doesNotMatch(f.clipboard, /Text s|PRIVATE|Private Document|Unchecked Video|Global Video|notebook\.google|Refresh failed/);
+  assert.equal(f.get('analysis-notes').value, 'PRIVATE DRAFT');
+  assert.deepEqual(f.calls.slice(before).map(({ name, world }) => [name, world]), Array(3).fill(['probeNotebookContext', 'MAIN']));
+  assert.deepEqual(f.created, []);
+});
+
+for (const purpose of ['report', 'page']) {
+  test(`${purpose} refuses implicit same-URL account changes and lets new account draft proceed without old evidence`, async () => {
+    const f = await researchPanel();
+    await f.change('analysis-notes', 'OLD NOTES', 'input');
+    await f.click('purpose-page'); await f.change('reviewed-report', 'OLD ARTICLE', 'input');
+    await f.click(`purpose-${purpose}`); f.clipboard = 'Clipboard before switch';
+    f.tabs[0].account = '1'; const before = f.calls.length;
+    await f.click(`copy-${purpose}`);
+    assert.equal(f.clipboard, 'Clipboard before switch'); assert.equal(f.get('analysis-notes').value, ''); assert.equal(f.get('reviewed-report').value, '');
+    assert.match(f.get('notice').textContent, /계정.*바뀌/);
+    assert.deepEqual(f.calls.slice(before).map(call => call.name), ['probeNotebookContext']);
+    await f.click('copy-markdown'); assert.match(f.clipboard, /Text s0/);
+    await f.click('purpose-report'); await f.change('analysis-notes', 'NEW NOTES', 'input'); await f.click('copy-report');
+    assert.match(f.get('notice').textContent, /본문을 추출/); assert.match(f.clipboard, /Text s0/);
+    await f.click('purpose-page'); await f.change('reviewed-report', 'NEW ARTICLE', 'input'); await f.click('copy-page');
+    assert.match(f.clipboard, /NEW ARTICLE/); assert.doesNotMatch(f.clipboard, /OLD|Public Video|00000000001|Text s/);
+  });
+}
+
+test('a failed local lookup and clipboard failure preserve drafts and make retry possible', async () => {
+  const f = await researchPanel();
+  await f.change('analysis-notes', 'PRESERVE NOTES', 'input'); await f.click('purpose-page');
+  await f.change('reviewed-report', 'PRESERVE ARTICLE', 'input'); f.clipboard = 'Prior clipboard';
+  const next = f.script;
+  f.script = call => { if (call.name === 'probeNotebookContext') throw Error('Permission denied'); return next(call); };
+  await f.click('copy-page');
+  assert.match(f.get('notice').textContent, /확인하지 못했습니다/); assert.equal(f.clipboard, 'Prior clipboard');
+  assert.equal(f.get('analysis-notes').value, 'PRESERVE NOTES'); assert.equal(f.get('reviewed-report').value, 'PRESERVE ARTICLE');
+  f.script = next; f.clipboardHook = () => { throw Error('Clipboard denied'); };
+  await f.click('copy-page');
+  assert.match(f.get('notice').textContent, /클립보드.*다시/); assert.equal(f.get('notice').className, 'notice error');
+  assert.equal(f.clipboard, 'Prior clipboard'); assert.equal(f.get('reviewed-report').value, 'PRESERVE ARTICLE');
+  f.clipboardHook = null; await f.click('copy-page');
+  assert.match(f.clipboard, /PRESERVE ARTICLE/); assert.doesNotMatch(f.clipboard, /PRESERVE NOTES/);
+});
+
+test('a probe cannot approve copy after selection or observable navigation goes away and back', async () => {
+  for (const switchKind of ['selection', 'navigation']) {
+    const secondUrl = notebookUrl.replace('789abc', '789def');
+    const f = await researchPanel({ tabs: [{ id: 20, url: notebookUrl, active: true }, { id: 21, url: secondUrl }] });
+    await f.click('purpose-page'); await f.change('reviewed-report', 'OLD ARTICLE', 'input');
+    const gate = deferred(), entered = deferred(); const next = f.script;
+    f.script = call => {
+      if (call.name !== 'probeNotebookContext') return next(call);
+      entered.resolve(next(call)); return gate.promise;
+    };
+    await f.click('copy-page'); assert.equal(f.calls.at(-1).name, 'probeNotebookContext');
+    const result = await entered.promise;
+    if (switchKind === 'selection') {
+      await f.change('notebook-target', '21'); await f.change('notebook-target', '20');
+    } else {
+      await f.navigate(20, secondUrl); await f.navigate(20, notebookUrl);
+    }
+    gate.resolve(result); await f.flush();
+    assert.equal(f.clipboard, ''); assert.equal(f.get('reviewed-report').value, '');
+    f.script = next; await f.click('open-ai-copy'); await f.change('reviewed-report', 'NEW ARTICLE', 'input'); await f.click('copy-page');
+    assert.match(f.clipboard, /NEW ARTICLE/); assert.doesNotMatch(f.clipboard, /Public Video/);
+  }
+});
+
+test('standalone reviewed article needs no lookup; a failed linked opening does not become standalone', async () => {
+  const f = await panel({ tabs: [] }); await f.click('tab-sources'); await f.click('open-ai-copy'); await f.click('purpose-page');
+  await f.click('copy-page'); assert.match(f.get('notice').textContent, /붙여 넣어/); assert.equal(f.clipboard, '');
+  await f.change('reviewed-report', 'STANDALONE ARTICLE', 'input'); await f.click('copy-page');
+  assert.match(f.clipboard, /STANDALONE ARTICLE/); assert.equal(f.calls.length, 0);
+  const linked = await panel(); linked.queryHook = () => { throw Error('Lookup failed'); };
+  await linked.click('open-ai-copy'); await linked.click('purpose-page');
+  await linked.change('reviewed-report', 'NOT VERIFIED', 'input'); await linked.click('copy-page');
+  assert.equal(linked.clipboard, ''); assert.match(linked.get('notice').textContent, /확인하지 못했습니다/);
+  linked.queryHook = null; await linked.click('open-ai-copy'); assert.equal(linked.get('reviewed-report').disabled, false);
+});
+
+for (const discovery of ['rejected', 'pending']) {
+  test(`${discovery} initial tab discovery cannot approve standalone copying; retry binds the active notebook`, async () => {
+    const initial = deferred();
+    const f = await panel({ queryHook: () => {
+      if (discovery === 'rejected') throw Error('Initial tab discovery failed');
+      return initial.promise;
+    } });
+    f.clipboard = 'Previous clipboard';
+    await f.click('tab-sources'); await f.click('open-ai-copy');
+    if (!f.get('ai-copy-editor').hidden) {
+      await f.click('purpose-page'); await f.change('reviewed-report', 'UNVERIFIED ARTICLE', 'input'); await f.click('copy-page');
+    }
+    assert.equal(f.clipboard, 'Previous clipboard');
+    assert.equal(f.get('ai-copy-editor').hidden, true);
+    assert.match(f.get('notice').textContent, /확인.*다시/);
+    f.queryHook = null; initial.resolve();
+    await f.click('refresh-context'); await f.click('open-ai-copy'); await f.click('purpose-page');
+    await f.change('reviewed-report', 'VERIFIED ARTICLE', 'input'); await f.click('copy-page');
+    assert.match(f.clipboard, /VERIFIED ARTICLE/);
+    assert.deepEqual(f.calls.map(({ name, tabId }) => [name, tabId]), Array(2).fill(['probeNotebookContext', 20]));
+  });
+}
+
+test('a failed rediscovery keeps an automatically unbound draft and clipboard until retry', async () => {
+  const f = await panel({ tabs: [] });
+  await f.click('tab-sources'); await f.click('open-ai-copy'); await f.click('purpose-page');
+  await f.change('reviewed-report', 'PRESERVED STANDALONE ARTICLE', 'input');
+  f.clipboard = 'Previous clipboard'; f.queryHook = () => { throw Error('Discovery unavailable'); };
+  await f.refresh(); await f.click('copy-page');
+  assert.equal(f.clipboard, 'Previous clipboard');
+  assert.equal(f.get('reviewed-report').value, 'PRESERVED STANDALONE ARTICLE');
+  assert.match(f.get('notice').textContent, /확인.*다시/);
+  f.queryHook = null; await f.click('refresh-context'); await f.click('copy-page');
+  assert.match(f.clipboard, /PRESERVED STANDALONE ARTICLE/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('explicitly choosing no notebook permits standalone copy despite failed rediscovery', async () => {
+  const f = await panel();
+  await f.change('notebook-target', '');
+  f.queryHook = () => { throw Error('Discovery unavailable'); };
+  await f.refresh(); await f.click('open-ai-copy'); await f.click('purpose-page');
+  await f.change('reviewed-report', 'EXPLICIT STANDALONE ARTICLE', 'input'); await f.click('copy-page');
+  assert.match(f.clipboard, /EXPLICIT STANDALONE ARTICLE/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('a nonnumeric explicit account shows the numeric limit and cannot authorize a linked draft or copy', async () => {
+  const f = await panel({ tabs: [{ id: 20, url: `${notebookUrl}?authuser=synthetic%40example.test`, active: true }] });
+  f.clipboard = 'Previous clipboard';
+  await f.click('open-ai-copy');
+  assert.equal(f.get('ai-copy-editor').hidden, true);
+  assert.equal(f.clipboard, 'Previous clipboard');
+  assert.match(f.get('notice').textContent, /1~2자리 숫자/);
+  assert.doesNotMatch(f.get('notice').textContent, /synthetic@example/);
+});
+
+test('same-URL reload during the probe postpones copy but preserves an unconfirmed draft', async () => {
+  const f = await researchPanel();
+  await f.click('purpose-page'); await f.change('reviewed-report', 'DRAFT DURING RELOAD', 'input');
+  const gate = deferred(), next = f.script;
+  f.script = call => call.name === 'probeNotebookContext' ? gate.promise : next(call);
+  await f.click('copy-page');
+  assert.equal(f.calls.at(-1).name, 'probeNotebookContext');
+  const oldContext = next(f.calls.at(-1));
+  await f.tabStatus(20, 'loading'); await f.tabStatus(20, 'complete');
+  gate.resolve(oldContext); await f.flush();
+  assert.equal(f.clipboard, ''); assert.equal(f.get('reviewed-report').value, 'DRAFT DURING RELOAD');
+  assert.match(f.get('notice').textContent, /다시 시도/);
+  f.script = next; await f.click('copy-page');
+  assert.match(f.clipboard, /DRAFT DURING RELOAD/); assert.match(f.clipboard, /Public Video/);
+});
+
+test('two panels share saved templates but not edits, copy drafts, or failed changes', async () => {
+  const shared = backend();
+  const a = await researchPanel({ shared }), b = await researchPanel({ shared });
+  const initial = shared.read();
+  await b.change('analysis-notes', 'B PRIVATE NOTES', 'input');
+  await b.change('custom-template', 'B UNSAVED EDIT', 'input');
+  await a.change('custom-template', 'A SAVED FORMAT', 'input'); await a.click('save-template');
+  await b.change('use-custom-template', true); await b.click('copy-report');
+  assert.match(b.clipboard, /A SAVED FORMAT/); assert.match(b.clipboard, /B PRIVATE NOTES/); assert.doesNotMatch(b.clipboard, /B UNSAVED EDIT/);
+  assert.equal(b.get('custom-template').value, 'B UNSAVED EDIT');
+  const save = shared.storage.set;
+  shared.storage.set = async () => { throw Error('Disk failure'); };
+  await a.change('custom-template', 'A NEW FORMAT', 'input'); await a.click('save-template');
+  assert.equal(a.get('notice').className, 'notice error'); assert.equal(a.get('custom-template').value, 'A NEW FORMAT');
+  assert.deepEqual(shared.read(), { ...initial, customTemplate: 'A SAVED FORMAT' });
+  shared.storage.set = save; await a.click('save-template'); await b.click('copy-report');
+  assert.match(b.clipboard, /A NEW FORMAT/);
+  await a.change('custom-template', '   ', 'input'); await a.click('save-template');
+  assert.equal(a.get('notice').className, 'notice error'); assert.deepEqual(shared.read(), { ...initial, customTemplate: 'A NEW FORMAT' });
+  await a.click('delete-template'); await b.click('copy-report');
+  assert.match(b.clipboard, /한 줄 결론/); assert.match(b.clipboard, /B PRIVATE NOTES/); assert.doesNotMatch(b.clipboard, /A NEW FORMAT|B UNSAVED EDIT/);
+  assert.equal(b.get('custom-template').value, 'B UNSAVED EDIT'); assert.deepEqual(shared.read(), initial);
+  const reopened = await panel({ shared }); await reopened.click('open-ai-copy');
+  assert.equal(reopened.get('analysis-notes').value, ''); assert.equal(reopened.get('reviewed-report').value, '');
+});

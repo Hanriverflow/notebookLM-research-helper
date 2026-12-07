@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import * as core from '../extension/core.js';
 import * as pages from '../extension/page-actions.js';
 import { createVideoCommandHandler, connectVideos } from '../extension/video-store.js';
+import { connectTemplate } from '../extension/template-store.js';
 
 const html = await readFile(new URL('../extension/panel.html', import.meta.url), 'utf8');
 const script = await readFile(new URL('../extension/panel.js', import.meta.url), 'utf8');
@@ -51,9 +52,11 @@ function createDocument() {
 
 export function backend(initial = {}) {
   let stored = structuredClone(initial); const listeners = new Set();
+  const publish = changes => listeners.forEach(fn => fn(changes, 'local'));
   const storage = {
     get: async () => structuredClone(stored),
-    set: async values => { const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { newValue: structuredClone(value) }])); stored = { ...stored, ...structuredClone(values) }; listeners.forEach(fn => fn(changes, 'local')); },
+    set: async values => { const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { oldValue: structuredClone(stored[key]), newValue: structuredClone(value) }])); stored = { ...stored, ...structuredClone(values) }; publish(changes); },
+    remove: async key => { if (Object.hasOwn(stored, key)) { const oldValue = stored[key]; delete stored[key]; publish({ [key]: { oldValue } }); } },
   };
   const handler = createVideoCommandHandler(storage);
   return { handler, listeners, storage, read: () => structuredClone(stored) };
@@ -63,7 +66,7 @@ export async function panel(options = {}) {
   const document = createDocument(), shared = options.shared || backend(options.initial);
   let now = Date.now(), timerId = 0; const timers = new Map();
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
-  const f = { document, shared, calls: [], clipboard: '', tabs: options.tabs || [{ id: 20, active: true, url: notebookUrl, title: 'Notebook', windowId: 1 }], sourceCount: options.sourceCount ?? 2, omissions: options.omissions || [], script: null, queryHook: null, runtimeHook: null, created: [], errors: document.errors };
+  const f = { document, shared, calls: [], clipboard: '', tabs: options.tabs || [{ id: 20, active: true, url: notebookUrl, title: 'Notebook', windowId: 1 }], sourceCount: options.sourceCount ?? 2, omissions: options.omissions || [], script: null, queryHook: options.queryHook, runtimeHook: null, created: [], errors: document.errors };
   const listeners = { activated: new Set(), updated: new Set(), removed: new Set() };
   const event = set => ({ addListener: fn => set.add(fn), removeListener: fn => set.delete(fn) });
   const chrome = {
@@ -76,7 +79,7 @@ export async function panel(options = {}) {
       onActivated: event(listeners.activated), onUpdated: event(listeners.updated), onRemoved: event(listeners.removed),
     },
     scripting: { executeScript: async request => {
-      const call = { tabId: request.target.tabId, name: request.func.name, ...request.args[0] }; f.calls.push(call);
+      const call = { tabId: request.target.tabId, name: request.func.name, world: request.world, ...request.args[0] }; f.calls.push(call);
       const result = f.script ? await f.script(call) : f.defaultResult(call); return [{ result }];
     } },
   };
@@ -85,9 +88,13 @@ export async function panel(options = {}) {
     if (call.operation === 'text') return { text: `Text ${call.sourceId}` };
     const tab = f.tabs.find(tab => tab.id === call.tabId), url = new URL(tab.url);
     const id = url.pathname.split('/').at(-1), urlAuthuser = url.searchParams.get('authuser') || '';
-    return { notebook: { id, title: tab.title, url: tab.url, context: { origin: url.origin, notebookId: id, authuser: urlAuthuser || '0', urlAuthuser } }, sources: Array.from({ length: f.sourceCount }, (_, index) => ({ id: `s${index}`, title: `Source ${index}`, kind: '문서', url: '', channel: '' })), reportedCount: f.sourceCount + f.omissions.length, omissions: f.omissions };
+    const context = { origin: url.origin, notebookId: id, authuser: urlAuthuser || tab.account || '0', urlAuthuser };
+    if (call.name === 'probeNotebookContext') return vm.runInNewContext(`(${pages.probeNotebookContext})()`, {
+      location: url, URLSearchParams, window: { WIZ_global_data: { QrtxK: tab.account || '0' } },
+    });
+    return { notebook: { id, title: tab.title, url: tab.url, context }, sources: Array.from({ length: f.sourceCount }, (_, index) => ({ id: `s${index}`, title: `Source ${index}`, kind: '문서', url: '', channel: '' })), reportedCount: f.sourceCount + f.omissions.length, omissions: f.omissions };
   };
-  const context = vm.createContext({ ...core, ...pages, connectVideos, document, chrome: options.readonly ? undefined : chrome, navigator: { clipboard: { writeText: async text => { f.clipboard = text; } } }, URL, Blob, Date: ClockDate, console, structuredClone,
+  const context = vm.createContext({ ...core, ...pages, connectVideos, connectTemplate, document, chrome: options.readonly ? undefined : chrome, navigator: { clipboard: { writeText: async text => { if (f.clipboardHook) await f.clipboardHook(); f.clipboard = text; } } }, URL, Blob, Date: ClockDate, console, structuredClone,
     setTimeout: (fn, delay) => { const timer = { id: ++timerId, unref() {} }; timers.set(timer, { fn, at: now + delay }); return timer; }, clearTimeout: timer => timers.delete(timer), addEventListener() {},
   });
   f.get = id => document.getElementById(id);
@@ -96,6 +103,16 @@ export async function panel(options = {}) {
   f.change = async (id, value, event = 'change') => { const element = typeof id === 'string' ? f.get(id) : id; if (typeof value === 'boolean') element.checked = value; else element.value = value; element.fire(event); await f.flush(); };
   f.advance = async ms => { now += ms; for (const [timer, value] of [...timers]) if (value.at <= now) { timers.delete(timer); value.fn(); } await f.flush(); };
   f.refresh = async () => { listeners.updated.forEach(fn => fn(0, { status: 'complete' })); await f.flush(); };
+  f.navigate = async (tabId, url) => {
+    f.tabs.find(tab => tab.id === tabId).url = url;
+    listeners.updated.forEach(fn => fn(tabId, { url }));
+    await f.flush();
+  };
+  f.tabStatus = async (tabId, status) => {
+    f.tabs.find(tab => tab.id === tabId).status = status;
+    listeners.updated.forEach(fn => fn(tabId, { status }));
+    await f.flush();
+  };
   vm.runInContext(script.replace(/^import .+;\r?\n/gm, ''), context, { filename: 'extension/panel.js' }); await f.flush();
   return f;
 }

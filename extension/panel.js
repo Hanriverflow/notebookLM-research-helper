@@ -1,11 +1,19 @@
-import { pageKind, mergeVideos, linksFromText, composeMarkdown, exportFilename } from './core.js';
-import { collectYouTube, readNotebook } from './page-actions.js';
+import { pageKind, mergeVideos, linksFromText, composeMarkdown, exportFilename, reportCopyEligibility, pageCopyEligibility, composeReportCopy, composePageCopy, selectPageVideos } from './core.js';
+import { collectYouTube, readNotebook, probeNotebookContext } from './page-actions.js';
 import { connectVideos } from './video-store.js';
+import { connectTemplate } from './template-store.js';
 
 const $ = id => document.getElementById(id);
 const state = { videos: [], sources: [], notebook: null, notebookTabId: null, targetTabId: null, notebookTabs: [], tab: null, view: 'videos', job: null, undo: null, cooldowns: new Map() };
 const available = Boolean(globalThis.chrome?.runtime?.id);
 let library, cooldownTimer;
+let targetRoute = null, targetRevision = 0, refreshRevision = 0, confirmedRefresh, targetPicked = false;
+let draftBinding = null, copyNotebook = null, purpose = 'report', checkingCopy = false;
+let templateStore, templateLoading, savedTemplate = null, templateRevision = 0, templateDirty = false, writingTemplate = false;
+const changedContext = '노트북이나 계정이 바뀌었습니다. 이전 초안과 이어쓰기 자료 연결을 비웠습니다.';
+const changedDuringCheck = '확인 중에 대상 탭이 바뀌었거나 다시 로드되었습니다. 다시 시도해 주세요.';
+const unverifiedContext = '노트북과 계정을 확인하지 못했습니다. 해당 탭을 확인한 뒤 다시 시도해 주세요.';
+const undiscoveredContext = '대상 탭을 확인하지 못했습니다. ‘현재 탭 다시 확인’을 누른 뒤 다시 시도해 주세요.';
 
 function notify(message, error = false) {
   $('notice').textContent = message;
@@ -27,6 +35,36 @@ function urlContext(rawUrl) {
 }
 const contextKey = context => JSON.stringify([context.origin, context.notebookId, context.urlAuthuser]);
 const routeOf = rawUrl => { const url = new URL(rawUrl); return url.origin + url.pathname + url.search; };
+const notebookRoute = url => pageKind(url) === 'notebook' ? contextKey(urlContext(url)) : null;
+const sameBinding = (left, right) => left.tabId === right.tabId &&
+  contextKey(left.context) === contextKey(right.context) && left.context.authuser === right.context.authuser;
+
+function clearDraftBinding() {
+  draftBinding = null;
+  $('analysis-notes').value = ''; $('reviewed-report').value = '';
+  renderCopyEditor();
+}
+function invalidateCopyTarget() {
+  const restoreFocus = $('ai-copy-editor').contains(document.activeElement);
+  targetRevision++;
+  copyNotebook = null;
+  clearDraftBinding();
+  if (restoreFocus) $('open-ai-copy').focus();
+  if (!$('ai-copy-editor').hidden) notify(`${changedContext} 입력을 다시 열어 주세요.`, true);
+}
+function trackTargetRoute(url) {
+  const route = notebookRoute(url);
+  if (route === targetRoute) return;
+  targetRoute = route;
+  invalidateCopyTarget();
+}
+function selectTarget(tabId, url) {
+  if (state.targetTabId === tabId) return;
+  state.targetTabId = tabId;
+  targetRoute = notebookRoute(url);
+  invalidateCopyTarget();
+}
+
 function renderNotebookChoices() {
   const options = state.notebookTabs.map(tab => {
     const option = document.createElement('option'); option.value = String(tab.id);
@@ -35,7 +73,7 @@ function renderNotebookChoices() {
     return option;
   });
   const placeholder = document.createElement('option'); placeholder.value = '';
-  placeholder.textContent = state.notebookTabs.length ? '자료를 꺼낼 노트북 선택' : '현재 창에 열린 노트북이 없습니다';
+  placeholder.textContent = state.notebookTabs.length ? '노트북 선택 안 함' : '현재 창에 열린 노트북이 없습니다';
   if (state.targetTabId !== null && !state.notebookTabs.some(tab => tab.id === state.targetTabId)) {
     const missing = document.createElement('option'); missing.value = String(state.targetTabId); missing.textContent = '선택한 노트북 탭을 찾을 수 없습니다'; options.push(missing);
   }
@@ -44,10 +82,20 @@ function renderNotebookChoices() {
 }
 async function refreshContext() {
   if (!available) return;
-  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const refresh = ++refreshRevision;
+  let tabs;
+  try { tabs = await chrome.tabs.query({ currentWindow: true }); }
+  catch {
+    if (refresh !== refreshRevision) return;
+    throw new Error(undiscoveredContext);
+  }
+  if (refresh !== refreshRevision) return;
   state.tab = tabs.find(tab => tab.active);
   state.notebookTabs = tabs.filter(tab => pageKind(tab.url) === 'notebook');
-  if (state.targetTabId === null && pageKind(state.tab?.url) === 'notebook') state.targetTabId = state.tab.id;
+  if (!targetPicked && state.targetTabId === null && pageKind(state.tab?.url) === 'notebook') selectTarget(state.tab.id, state.tab.url);
+  const target = tabs.find(tab => tab.id === state.targetTabId);
+  if (target) trackTargetRoute(target.url);
+  confirmedRefresh = refresh;
   renderNotebookChoices();
   const kind = pageKind(state.tab?.url);
   const labels = { youtube: '유튜브에서 영상을 모을 수 있어요', notebook: '이 노트북에서 자료를 꺼낼 수 있어요', 'notebook-home': '자료가 있는 노트북을 열어 주세요', other: '유튜브 또는 노트북 탭을 열어 주세요' };
@@ -70,6 +118,45 @@ async function guardTab(tabId, expected, kind) {
   if (!tab || pageKind(tab.url) !== kind || (kind === 'youtube' ? routeOf(tab.url) !== expected : contextKey(urlContext(tab.url)) !== contextKey(expected))) {
     const error = new Error('선택한 탭의 페이지가 바뀌었거나 닫혔습니다. 목록을 다시 불러와 주세요.'); error.code = 'CONTEXT_CHANGED'; throw error;
   }
+}
+async function confirmLinkedCopyBinding(revision) {
+  const tabId = state.targetTabId;
+  if (tabId === null) return null;
+  const currentTab = async () => {
+    let tabs;
+    try { tabs = await chrome.tabs.query({ currentWindow: true }); }
+    catch { throw new Error(unverifiedContext); }
+    if (revision !== targetRevision) throw new Error(changedDuringCheck);
+    const tab = tabs.find(tab => tab.id === tabId);
+    if (!tab?.url) throw new Error(unverifiedContext);
+    trackTargetRoute(tab.url);
+    if (revision !== targetRevision) throw new Error(changedContext);
+    if (!targetRoute || tab.status === 'loading') throw new Error(unverifiedContext);
+  };
+  await currentTab();
+  if (revision !== targetRevision) throw new Error(changedDuringCheck);
+  let context;
+  try { context = await runInTab(tabId, probeNotebookContext, {}, 'MAIN'); }
+  catch (error) {
+    if (revision !== targetRevision) throw new Error(changedDuringCheck);
+    if (error.code === 'UNSUPPORTED_ACCOUNT_MARKER') throw error;
+    throw new Error(unverifiedContext);
+  }
+  await currentTab();
+  if (revision !== targetRevision) throw new Error(changedDuringCheck);
+  if (contextKey(context) !== targetRoute || typeof context.authuser !== 'string' || !/^\d{1,2}$/.test(context.authuser)) throw new Error(unverifiedContext);
+  return { tabId, context };
+}
+function adoptCopyBinding(binding) {
+  const sourcesChanged = copyNotebook && (!binding.context || !sameBinding(copyNotebook, binding));
+  const draftsChanged = draftBinding?.context && (!binding.context || !sameBinding(draftBinding, binding));
+  if (sourcesChanged || draftsChanged) {
+    copyNotebook = null;
+    clearDraftBinding();
+  }
+  draftBinding = binding;
+  renderCopyEditor();
+  return Boolean(sourcesChanged || draftsChanged);
 }
 function visibleVideos() {
   const query = $('video-search').value.trim().toLocaleLowerCase();
@@ -101,6 +188,8 @@ function updateButtons() {
   $('clear-videos').disabled = busy || !state.videos.length; $('select-videos').disabled = busy || !shown.length;
   $('select-sources').disabled = busy || !state.sources.length; $('add-urls').disabled = busy || !library;
   $('open-youtube').disabled = !available; $('open-notebook').disabled = !available;
+  $('open-ai-copy').disabled = busy || !available;
+  renderCopyEditor();
   $('video-limit').disabled = busy; $('notebook-target').disabled = busy;
   $('undo-delete').disabled = busy || !state.undo || state.undo.expiresAt <= Date.now();
   const hiddenSelected = state.videos.filter(v => v.selected && !shown.includes(v)).length;
@@ -216,9 +305,103 @@ async function collectVideos() {
   } finally { finishJob(job); }
 }
 function selectedLinks() { return state.videos.filter(v => v.selected).map(v => v.url).join('\n'); }
-async function copy(text) {
+async function copy(text, failure = '클립보드 복사가 막혔습니다. 파일 저장 버튼을 이용해 주세요.') {
   if (!text) throw new Error('먼저 자료를 선택해 주세요.');
-  try { await navigator.clipboard.writeText(text); } catch { throw new Error('클립보드 복사가 막혔습니다. 파일 저장 버튼을 이용해 주세요.'); }
+  try { await navigator.clipboard.writeText(text); } catch { throw new Error(failure); }
+}
+function renderCopyEditor() {
+  $('open-ai-copy').textContent = draftBinding ? '이어쓰기 입력 다시 확인' : '이어쓰기 입력 열기';
+  $('ai-copy-context').hidden = Boolean(draftBinding);
+  for (const key of ['report', 'page']) {
+    const active = purpose === key;
+    $(`${key}-copy-editor`).hidden = !active;
+    $(`purpose-${key}`).classList.toggle('active', active);
+    $(`purpose-${key}`).setAttribute('aria-pressed', String(active));
+    $(`copy-${key}`).disabled = !draftBinding || Boolean(state.job);
+  }
+  for (const id of ['analysis-notes', 'reviewed-report']) $(id).disabled = !draftBinding;
+}
+function setPurpose(next) {
+  purpose = next;
+  if (draftBinding) $('notice').hidden = true;
+  renderCopyEditor();
+}
+async function withCopyBinding(action) {
+  if (checkingCopy || state.job) throw new Error('진행 중인 요청이 끝난 뒤 다시 시도해 주세요.');
+  checkingCopy = true;
+  const revision = targetRevision;
+  try {
+    const linked = await confirmLinkedCopyBinding(revision);
+    if (revision !== targetRevision) throw new Error(changedDuringCheck);
+    if (state.job) throw new Error('진행 중인 요청이 끝난 뒤 다시 시도해 주세요.');
+    if (!linked && !targetPicked && confirmedRefresh !== refreshRevision) throw new Error(undiscoveredContext);
+    await action(adoptCopyBinding(linked ?? { tabId: null, context: null }));
+  } finally { checkingCopy = false; }
+}
+async function openCopyEditor() {
+  await withCopyBinding(changed => {
+    $('ai-copy-editor').hidden = false;
+    $('open-ai-copy').setAttribute('aria-expanded', 'true');
+    $(purpose === 'report' ? 'analysis-notes' : 'reviewed-report').focus();
+    if (changed) notify(changedContext, true);
+    else $('notice').hidden = true;
+  });
+}
+async function copyForPurpose(kind) {
+  if (!draftBinding || purpose !== kind) throw new Error('이어쓰기 입력을 먼저 열어 주세요.');
+  await withCopyBinding(changed => {
+    if (changed) { $(kind === 'report' ? 'analysis-notes' : 'reviewed-report').focus(); throw new Error(changedContext); }
+    if (purpose !== kind || state.view !== 'sources') throw new Error('복사할 목적을 다시 선택해 주세요.');
+    const sources = copyNotebook ? state.sources : [];
+    const reviewedReport = $('reviewed-report').value;
+    const report = kind === 'report';
+    const eligibility = report ? reportCopyEligibility(sources) : pageCopyEligibility(reviewedReport);
+    if (!eligibility.allowed) throw new Error(eligibility.reason);
+    const text = report ? composeReportCopy({
+      sources, omissions: state.notebook.omissions, notes: $('analysis-notes').value,
+      template: $('use-custom-template').checked ? savedTemplate ?? '' : '',
+    }) : composePageCopy({ reviewedReport, videos: selectPageVideos(sources) });
+    return copy(text, '클립보드에 복사하지 못했습니다. 입력은 남아 있으니 다시 시도해 주세요.').then(() => {
+      notify(report ? '리포트용 텍스트를 복사했어요.' : '공유 페이지용 텍스트를 복사했어요.');
+    });
+  });
+}
+function renderTemplate() {
+  if (!templateDirty) $('custom-template').value = savedTemplate ?? '';
+  const use = $('use-custom-template');
+  use.disabled = savedTemplate === null;
+  if (use.disabled) use.checked = false;
+  $('template-status').textContent = savedTemplate === null ? '기본 양식을 사용합니다.' :
+    use.checked ? '저장한 내 양식을 사용합니다.' : '내 양식이 저장되어 있습니다. 선택하지 않으면 기본 양식을 사용합니다.';
+  $('custom-template').disabled = !templateStore;
+  $('save-template').disabled = !templateStore || writingTemplate;
+  $('delete-template').disabled = !templateStore || writingTemplate || savedTemplate === null;
+}
+function connectCopyTemplate() {
+  if (templateStore) return Promise.resolve();
+  if (!templateLoading) {
+    const connection = connectTemplate(chrome, text => { templateRevision++; savedTemplate = text; renderTemplate(); });
+    templateLoading = connection.ready.then(() => { templateStore = connection; renderTemplate(); }, () => {
+      connection.dispose();
+      throw new Error('내 양식을 불러오지 못했습니다. 현재 탭 다시 확인 버튼으로 재시도해 주세요.');
+    }).finally(() => { templateLoading = null; });
+  }
+  return templateLoading;
+}
+async function updateTemplate(remove) {
+  if (!templateStore || writingTemplate) return;
+  const field = $('custom-template'), text = field.value, revision = templateRevision;
+  if (!remove && !text.trim()) throw new Error('저장할 양식을 입력해 주세요.');
+  writingTemplate = true; renderTemplate();
+  try {
+    if (remove) await templateStore.remove();
+    else await templateStore.save(text);
+    if (revision === templateRevision) savedTemplate = remove ? null : text;
+    if (text === field.value) templateDirty = false;
+    notify(remove ? '내 양식을 삭제했어요. 기본 양식을 사용합니다.' : '내 양식을 저장했어요.');
+  } catch {
+    throw new Error(remove ? '내 양식을 삭제하지 못했습니다. 다시 시도해 주세요.' : '내 양식을 저장하지 못했습니다. 다시 시도해 주세요.');
+  } finally { writingTemplate = false; renderTemplate(); }
 }
 function download(text, filename, type = 'text/markdown;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -228,7 +411,7 @@ function download(text, filename, type = 'text/markdown;charset=utf-8') {
 async function openNotebook() {
   const tabs = await chrome.tabs.query({ currentWindow: true });
   const notebooks = tabs.filter(tab => pageKind(tab.url) === 'notebook');
-  if (state.targetTabId === null && notebooks.length === 1) { state.targetTabId = notebooks[0].id; state.notebookTabs = notebooks; renderNotebookChoices(); }
+  if (state.targetTabId === null && notebooks.length === 1) { selectTarget(notebooks[0].id, notebooks[0].url); state.notebookTabs = notebooks; renderNotebookChoices(); }
   if (state.targetTabId !== null) {
     const target = tabs.find(tab => tab.id === state.targetTabId && pageKind(tab.url) === 'notebook');
     if (!target) throw new Error('선택한 노트북 탭을 찾을 수 없습니다. 다른 노트북을 직접 선택해 주세요.');
@@ -255,15 +438,19 @@ async function loadSources() {
     await refreshContext();
     const tab = state.notebookTabs.find(t => t.id === state.targetTabId);
     if (!tab) throw new Error('현재 창에서 자료가 있는 노트북을 선택해 주세요.');
-    const context = urlContext(tab.url); key = contextKey(context); checkCooldown(key); if (job.cancelled) return;
+    const context = urlContext(tab.url), revision = targetRevision; key = contextKey(context); checkCooldown(key); if (job.cancelled) return;
     const result = await runInTab(tab.id, readNotebook, { operation: 'list', context, retryDelay: Math.min(300000, 30000 * 2 ** (state.cooldowns.get(key)?.strikes || 0)) }, 'MAIN');
     await guardTab(tab.id, context, 'notebook'); if (job.cancelled || state.job !== job) return;
     const sameContext = state.notebook && JSON.stringify(state.notebook.context) === JSON.stringify(result.notebook.context);
     const old = sameContext ? new Map(state.sources.map(s => [s.id, s])) : new Map();
     state.notebook = { ...result.notebook, omissions: result.omissions, reportedCount: result.reportedCount }; state.notebookTabId = tab.id;
     state.sources = result.sources.map(s => ({ ...s, selected: old.get(s.id)?.selected ?? true, lastSuccess: old.get(s.id)?.lastSuccess || null, attempt: old.get(s.id)?.attempt || { state: 'idle' } }));
+    const loaded = { tabId: tab.id, context: result.notebook.context };
+    const cleared = revision === targetRevision && draftBinding?.context && !sameBinding(draftBinding, loaded);
+    if (cleared) clearDraftBinding();
+    copyNotebook = revision === targetRevision ? loaded : null;
     state.cooldowns.delete(key); $('handoff-note').hidden = true; renderSources();
-    notify(`${result.reportedCount}개 중 ${state.sources.length}개 소스를 불러왔어요.${result.omissions.length ? ` 확인하지 못한 ${result.omissions.length}개는 화면과 저장 파일에 남깁니다.` : ''}`);
+    notify(`${cleared ? `${changedContext} 입력을 다시 열어 주세요. ` : ''}${result.reportedCount}개 중 ${state.sources.length}개 소스를 불러왔어요.${result.omissions.length ? ` 확인하지 못한 ${result.omissions.length}개는 화면과 저장 파일에 남깁니다.` : ''}`);
   } catch (error) { if (error.code === 'RATE_LIMITED') rateLimit(job, error, key); throw error; }
   finally { finishJob(job); }
 }
@@ -313,7 +500,7 @@ async function deleteVideos(urls) {
 function on(id, action) { $(id).addEventListener('click', () => Promise.resolve().then(action).catch(error => notify(error.message || '작업을 완료하지 못했습니다.', true))); }
 
 on('tab-videos', () => setView('videos')); on('tab-sources', () => setView('sources'));
-on('refresh-context', async () => { if (available && !library) await connectLibrary(); await refreshContext(); }); on('collect-videos', collectVideos); on('load-sources', loadSources);
+on('refresh-context', async () => { if (available) await Promise.all([library || connectLibrary(), connectCopyTemplate(), refreshContext()]); }); on('collect-videos', collectVideos); on('load-sources', loadSources);
 on('extract-sources', () => extractSources('fresh')); on('retry-sources', () => extractSources('retry'));
 on('stop-job', () => { if (state.job?.cancellable) { state.job.cancelled = true; $('stop-job').disabled = true; $('activity-text').textContent = '진행 중인 요청이 끝나면 멈춥니다…'; } });
 on('open-youtube', () => chrome.tabs.create({ url: 'https://www.youtube.com/' })); on('open-notebook', openNotebook);
@@ -330,9 +517,17 @@ on('save-links', () => { download(selectedLinks() + '\n', '유튜브_영상_링�
 on('send-notebook', async () => { await copy(selectedLinks()); $('handoff-note').hidden = false; setView('sources'); if (await openNotebook() === false) return; await refreshContext(); notify('링크가 클립보드에 있어요. 노트북의 ‘소스 추가 → 웹사이트’에 붙여 넣으세요.'); });
 on('download-markdown', () => { download(composeMarkdown(state.notebook, state.sources), exportFilename(state.notebook.title)); notify('다운로드를 시작했어요. 저장한 .md 파일을 AI 채팅에 첨부하거나 Obsidian으로 옮기세요.'); });
 on('copy-markdown', async () => { await copy(composeMarkdown(state.notebook, state.sources)); notify('본문과 실패·누락 내역을 복사했어요.'); });
+on('open-ai-copy', openCopyEditor);
+on('purpose-report', () => setPurpose('report')); on('purpose-page', () => setPurpose('page'));
+on('copy-report', () => copyForPurpose('report')); on('copy-page', () => copyForPurpose('page'));
+on('save-template', () => updateTemplate(false)); on('delete-template', () => updateTemplate(true));
+$('custom-template').addEventListener('input', () => { templateDirty = true; });
+$('use-custom-template').addEventListener('change', renderTemplate);
 $('video-search').addEventListener('input', renderVideos);
 $('notebook-target').addEventListener('change', () => {
-  state.targetTabId = $('notebook-target').value ? Number($('notebook-target').value) : null;
+  targetPicked = true;
+  const tabId = $('notebook-target').value ? Number($('notebook-target').value) : null;
+  selectTarget(tabId, state.notebookTabs.find(tab => tab.id === tabId)?.url);
   updateButtons();
 });
 $('select-videos').addEventListener('change', async event => {
@@ -343,7 +538,7 @@ $('select-sources').addEventListener('change', event => { state.sources.forEach(
 
 async function connectLibrary() {
   const connection = connectVideos(chrome, snapshot => { state.videos = snapshot.videos; renderVideos(); });
-  try { await connection.ready; library = connection; }
+  try { await connection.ready; library = connection; updateButtons(); }
   catch (error) { connection.dispose(); throw error; }
 }
 async function init() {
@@ -353,10 +548,19 @@ async function init() {
     notify('이 화면은 확장 프로그램 안에서 동작합니다. 오른쪽 위 ? 버튼에서 설치 방법을 확인하세요.'); return;
   }
   chrome.tabs.onActivated.addListener(() => refreshContext().catch(() => {}));
-  chrome.tabs.onUpdated.addListener((tabId, change) => { if (change.url || change.status === 'complete') refreshContext().catch(() => {}); });
-  chrome.tabs.onRemoved.addListener(() => refreshContext().catch(() => {}));
-  globalThis.addEventListener('unload', () => library?.dispose(), { once: true });
-  await connectLibrary(); await refreshContext();
+  chrome.tabs.onUpdated.addListener((tabId, change) => {
+    if (tabId === state.targetTabId) {
+      if (change.status === 'loading') targetRevision++;
+      if (change.url) trackTargetRoute(change.url);
+    }
+    if (change.url || change.status === 'complete') refreshContext().catch(() => {});
+  });
+  chrome.tabs.onRemoved.addListener(tabId => {
+    if (tabId === state.targetTabId) { targetRoute = null; invalidateCopyTarget(); }
+    refreshContext().catch(() => {});
+  });
+  globalThis.addEventListener('unload', () => { library?.dispose(); templateStore?.dispose(); }, { once: true });
+  await Promise.all([connectLibrary(), connectCopyTemplate(), refreshContext()]);
   if (pageKind(state.tab?.url) === 'notebook') setView('sources');
 }
 init().catch(error => notify(error.message, true));
