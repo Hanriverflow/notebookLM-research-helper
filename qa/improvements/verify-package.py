@@ -37,7 +37,7 @@ result = {
     'permissionsUnchanged': True,
     'packageMatchesSource': True,
     'entries': len(expected),
-    'archive': str(archive_path),
+    'archive': archive_path.relative_to(root).as_posix(),
 }
 (root / 'qa' / 'improvements' / 'package-results.json').write_text(
     json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'

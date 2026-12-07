@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "permissionsUnchanged": true,
   "packageMatchesSource": true,
-  "entries": 15,
-  "archive": "D:\\Code\\Projects\\youtube_search\\research-helper\\dist\\research-pocket-1.1.0.zip"
+  "entries": 16,
+  "archive": "dist/research-pocket-1.2.0.zip"
 }
