@@ -52,6 +52,12 @@ function invalidateCopyTarget() {
   if (restoreFocus) $('open-ai-copy').focus();
   if (!$('ai-copy-editor').hidden) notify(`${changedContext} 입력을 다시 열어 주세요.`, true);
 }
+function invalidateReadBinding(binding) {
+  // A delayed read only establishes a change for the copy scope it started with.
+  if (!binding || (binding !== draftBinding && binding !== copyNotebook)) return false;
+  invalidateCopyTarget();
+  return true;
+}
 function trackTargetRoute(url) {
   const route = notebookRoute(url);
   if (route === targetRoute) return;
@@ -433,25 +439,30 @@ function rateLimit(job, error, key) {
   job.rateLimited = true; job.halted = '요청 제한으로 추출하지 못했습니다.'; updateButtons();
 }
 async function loadSources() {
-  const job = startJob('소스 목록을 읽고 있어요'); let key;
+  const job = startJob('소스 목록을 읽고 있어요'); let key, binding;
   try {
     await refreshContext();
     const tab = state.notebookTabs.find(t => t.id === state.targetTabId);
     if (!tab) throw new Error('현재 창에서 자료가 있는 노트북을 선택해 주세요.');
     const context = urlContext(tab.url), revision = targetRevision; key = contextKey(context); checkCooldown(key); if (job.cancelled) return;
+    binding = copyNotebook ?? draftBinding;
     const result = await runInTab(tab.id, readNotebook, { operation: 'list', context, retryDelay: Math.min(300000, 30000 * 2 ** (state.cooldowns.get(key)?.strikes || 0)) }, 'MAIN');
-    await guardTab(tab.id, context, 'notebook'); if (job.cancelled || state.job !== job) return;
+    await guardTab(tab.id, context, 'notebook'); if (job.cancelled || state.job !== job || revision !== targetRevision) return;
     const sameContext = state.notebook && JSON.stringify(state.notebook.context) === JSON.stringify(result.notebook.context);
     const old = sameContext ? new Map(state.sources.map(s => [s.id, s])) : new Map();
     state.notebook = { ...result.notebook, omissions: result.omissions, reportedCount: result.reportedCount }; state.notebookTabId = tab.id;
     state.sources = result.sources.map(s => ({ ...s, selected: old.get(s.id)?.selected ?? true, lastSuccess: old.get(s.id)?.lastSuccess || null, attempt: old.get(s.id)?.attempt || { state: 'idle' } }));
     const loaded = { tabId: tab.id, context: result.notebook.context };
-    const cleared = revision === targetRevision && draftBinding?.context && !sameBinding(draftBinding, loaded);
+    const cleared = draftBinding?.context && !sameBinding(draftBinding, loaded);
     if (cleared) clearDraftBinding();
-    copyNotebook = revision === targetRevision ? loaded : null;
+    copyNotebook = loaded;
     state.cooldowns.delete(key); $('handoff-note').hidden = true; renderSources();
     notify(`${cleared ? `${changedContext} 입력을 다시 열어 주세요. ` : ''}${result.reportedCount}개 중 ${state.sources.length}개 소스를 불러왔어요.${result.omissions.length ? ` 확인하지 못한 ${result.omissions.length}개는 화면과 저장 파일에 남깁니다.` : ''}`);
-  } catch (error) { if (error.code === 'RATE_LIMITED') rateLimit(job, error, key); throw error; }
+  } catch (error) {
+    if (error.code === 'RATE_LIMITED') rateLimit(job, error, key);
+    if (error.code === 'CONTEXT_CHANGED' && invalidateReadBinding(binding)) throw new Error(changedContext);
+    throw error;
+  }
   finally { finishJob(job); }
 }
 async function extractSources(mode) {
@@ -462,6 +473,9 @@ async function extractSources(mode) {
   const pending = mode === 'fresh' ? state.sources.filter(s => s.selected) : retrySources(); if (!pending.length) return;
   const job = startJob(`0 / ${pending.length}개 추출`, pending.length);
   const tabId = state.notebookTabId, retryDelay = Math.min(300000, 30000 * 2 ** (state.cooldowns.get(key)?.strikes || 0));
+  const binding = copyNotebook ?? draftBinding;
+  const readBinding = binding?.context && sameBinding(binding, { tabId, context: notebook.context }) ? binding : null;
+  let contextChanged = false, copyInvalidated = false;
   let cursor = 0, finished = 0; pending.forEach(source => { source.attempt = { state: 'idle' }; });
   const current = () => state.job === job && state.notebook === notebook;
   const worker = async () => {
@@ -472,12 +486,16 @@ async function extractSources(mode) {
         if (job.cancelled || job.halted) { source.attempt = { state: 'cancelled', error: job.halted || '추출을 중단했습니다.' }; continue; }
         const result = await runInTab(tabId, readNotebook, { operation: 'text', notebookId: notebook.id, sourceId: source.id, context: notebook.context, retryDelay }, 'MAIN');
         await guardTab(tabId, notebook.context, 'notebook'); if (!current()) return;
-        if (job.cancelled) source.attempt = { state: 'cancelled', error: '추출을 중단했습니다.' };
+        if (job.cancelled || contextChanged) source.attempt = { state: 'cancelled', error: job.halted || '추출을 중단했습니다.' };
         else { source.lastSuccess = { text: result.text, extractedAt: new Date().toISOString() }; source.attempt = { state: 'done' }; }
       } catch (error) {
         if (!current()) return;
         if (error.code === 'RATE_LIMITED') rateLimit(job, error, key);
-        if (error.code === 'CONTEXT_CHANGED') job.halted = error.message;
+        if (error.code === 'CONTEXT_CHANGED' && !contextChanged) {
+          contextChanged = true;
+          job.halted = error.message;
+          copyInvalidated = invalidateReadBinding(readBinding);
+        }
         source.attempt = { state: job.cancelled ? 'cancelled' : 'error', error: error.message };
       }
       finished++; $('activity-text').textContent = `${finished} / ${pending.length}개 추출`; $('progress').value = finished; renderSources();
@@ -488,7 +506,8 @@ async function extractSources(mode) {
     pending.filter(source => source.attempt.state === 'idle').forEach(source => { source.attempt = { state: job.cancelled ? 'cancelled' : 'error', error: job.halted || '추출을 중단했습니다.' }; });
     if (!job.rateLimited && !job.cancelled && !job.halted) state.cooldowns.delete(key); renderSources();
     const selected = state.sources.filter(s => s.selected), done = selected.filter(s => s.lastSuccess).length;
-    notify(`${job.cancelled ? '중지했습니다. ' : ''}${selected.length}개 중 ${done}개의 본문을 저장할 수 있어요. 이전 본문과 실패·누락 내역은 저장 파일에 표시됩니다.`, done === 0);
+    const stopped = copyInvalidated ? changedContext : contextChanged ? '노트북이나 계정이 바뀌어 추출을 중단했습니다.' : job.cancelled ? '중지했습니다.' : '';
+    notify(`${stopped ? `${stopped} ` : ''}${selected.length}개 중 ${done}개의 본문을 저장할 수 있어요. 이전 본문과 실패·누락 내역은 저장 파일에 표시됩니다.`, contextChanged || done === 0);
   } finally { finishJob(job); }
 }
 async function deleteVideos(urls) {
