@@ -47,6 +47,41 @@
         <div id="source-omissions" class="omissions" aria-label="목록에서 확인하지 못한 소스" hidden></div>
         <div id="source-empty" class="empty"><span class="empty-icon" aria-hidden="true">↓</span><strong>꺼내고 싶은 노트북을 열어 주세요.</strong><p>자료가 있는 노트북 안에서<br>‘소스 불러오기’를 누르면 됩니다.</p><button id="open-notebook" class="text-button">노트북 열기 ↗</button></div>
         <div id="source-actions" class="bottom-actions" hidden><button id="extract-sources" class="button primary wide">선택한 자료 최신 본문 추출</button><button id="retry-sources" class="button secondary wide retry-button">실패·미완료 자료 재시도</button><div class="secondary-actions"><button id="download-markdown" class="button secondary" disabled>.md 파일 저장</button><button id="copy-markdown" class="button secondary" disabled>본문 복사</button></div><p class="micro">이전 본문은 갱신에 실패해도 보존합니다.<br>패널을 닫기 전에 파일로 저장하세요.</p></div>
+        <section class="ai-copy" aria-labelledby="ai-copy-heading">
+          <h2 id="ai-copy-heading">다른 AI에서 이어쓰기</h2>
+          <button id="open-ai-copy" class="button secondary wide" aria-controls="ai-copy-editor" aria-expanded="false" disabled>이어쓰기 입력 열기</button>
+          <div id="ai-copy-editor" hidden>
+            <div class="tabs ai-purpose" role="group" aria-label="복사 목적">
+              <button id="purpose-report" class="tab active" aria-pressed="true" aria-controls="report-copy-editor">리포트용</button>
+              <button id="purpose-page" class="tab" aria-pressed="false" aria-controls="page-copy-editor">공유 페이지용</button>
+            </div>
+            <p id="ai-copy-context" class="micro" role="status" hidden>이어쓰기 입력을 다시 열어 노트북과 계정을 확인해 주세요.</p>
+            <div id="report-copy-editor">
+              <p class="ai-description">작성 지시, 양식, 선택한 출처와 추출한 본문을 복사합니다. 분석 메모를 넣으면 함께 복사합니다.</p>
+              <label for="analysis-notes">분석 메모 (선택)</label>
+              <textarea id="analysis-notes" rows="4"></textarea>
+              <label class="check-label ai-template-toggle"><input id="use-custom-template" type="checkbox" disabled> 내 양식으로 복사</label>
+              <p id="template-status" class="micro" role="status">기본 양식을 사용합니다.</p>
+              <button id="copy-report" class="button primary wide" disabled>리포트용 텍스트 복사</button>
+              <details class="manual">
+                <summary>내 양식 편집</summary>
+                <label for="custom-template">목차와 작성 지시</label>
+                <textarea id="custom-template" rows="4" disabled></textarea>
+                <p class="micro">저장하거나 삭제한 양식만 이 브라우저의 패널에서 공유합니다.</p>
+                <div class="secondary-actions">
+                  <button id="save-template" class="button secondary" disabled>양식 저장</button>
+                  <button id="delete-template" class="button secondary" disabled>양식 삭제</button>
+                </div>
+              </details>
+            </div>
+            <div id="page-copy-editor" hidden>
+              <p id="page-copy-description" class="ai-description">붙여 넣은 글은 그대로 전달됩니다. 선택한 영상의 원본 링크가 있으면 함께 복사합니다. 복사는 게시가 아닙니다.</p>
+              <label for="reviewed-report">검토한 리포트 (필수)</label>
+              <textarea id="reviewed-report" aria-describedby="page-copy-description" rows="6"></textarea>
+              <button id="copy-page" class="button primary wide" disabled>공유 페이지용 텍스트 복사</button>
+            </div>
+          </div>
+        </section>
       </section>
       <div id="activity" class="activity" hidden><div class="activity-top"><span id="activity-text">작업 중…</span><button id="stop-job" class="text-button">중지</button></div><progress id="progress" aria-label="작업 진행률"></progress></div>
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>

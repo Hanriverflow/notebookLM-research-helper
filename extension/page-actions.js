@@ -44,6 +44,20 @@ export function collectYouTube({ scroll = false, route } = {}) {
   return { videos: [...videos.values()], label: search ? '검색 결과' : channel ? '채널 동영상' : '재생목록' };
 }
 
+export function probeNotebookContext() {
+  const { origin, hostname, protocol, pathname, search } = location;
+  const notebookId = pathname.match(/\/notebook\/([0-9a-f-]{36})(?:\/|$)/i)?.[1];
+  if (protocol !== 'https:' || !['notebook.google.com', 'notebooklm.google.com'].includes(hostname) || !notebookId) {
+    return { error: '열려 있는 노트북을 확인하지 못했습니다.' };
+  }
+  // Match readNotebook's account precedence without touching its RPC or authentication data.
+  const urlAuthuser = new URLSearchParams(search).get('authuser') || '';
+  const index = urlAuthuser || window.WIZ_global_data?.QrtxK;
+  const authuser = typeof index === 'string' || typeof index === 'number' ? String(index) : '';
+  if (!/^\d{1,2}$/.test(authuser)) return { error: '노트북 계정 순번을 확인하지 못했습니다.' };
+  return { origin, notebookId, urlAuthuser, authuser };
+}
+
 export async function readNotebook({ operation, notebookId, sourceId, context: expectedContext, retryDelay = 30000 } = {}) {
   const hosts = ['notebook.google.com', 'notebooklm.google.com'];
   if (location.protocol !== 'https:' || !hosts.includes(location.hostname)) return { error: 'Gemini 노트북 탭에서 실행해 주세요.' };

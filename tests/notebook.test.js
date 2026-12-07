@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { readNotebook } from '../extension/page-actions.js';
+import * as pageActions from '../extension/page-actions.js';
+const { readNotebook } = pageActions;
 
 const notebookId = '12345678-1234-1234-1234-123456789abc';
 const url = `https://notebook.google.com/notebook/${notebookId}?authuser=1`;
@@ -18,8 +19,28 @@ function fixture({ data, http = 200, auth = true, href = url, malformed = false,
       return { ok: http === 200, status: http, headers: { get: () => retryAfter }, text: async () => { afterText?.(ctx); return malformed ? '<html>Sign in</html>' : ")]}'\n123\n" + JSON.stringify([['wrb.fr', id, JSON.stringify(data)]]); } };
     },
   });
-  return { calls, run: args => vm.runInContext(`(${readNotebook.toString()})`, ctx)(args) };
+  return { calls, ctx, run: args => vm.runInContext(`(${readNotebook.toString()})`, ctx)(args) };
 }
+
+test('local notebook probe matches extraction account precedence without reading secrets or making requests', async () => {
+  for (const [href, index, expected] of [[url, '0', '1'], [url.split('?')[0], 0, '0'], [url.split('?')[0], '1', '1']]) {
+    const f = fixture({ href, data: [['Notebook', []]] });
+    f.ctx.window.WIZ_global_data.QrtxK = index;
+    const extracted = await f.run({ operation: 'list' });
+    Object.defineProperty(f.ctx.window.WIZ_global_data, 'SNlM0e', { get() { throw new Error('Probe read a secret'); } });
+    const probe = vm.runInContext(`(${pageActions.probeNotebookContext})`, f.ctx);
+    assert.deepEqual({ ...probe() }, { origin: new URL(href).origin, notebookId, urlAuthuser: new URL(href).searchParams.get('authuser') || '', authuser: expected });
+    assert.deepEqual({ ...probe() }, { ...extracted.notebook.context });
+    assert.equal(f.calls.length, 1);
+  }
+  for (const href of [url.split('?')[0], url.replace('authuser=1', 'authuser=person@example.test'), url.replace('notebook.google.com', 'foreign.example')]) {
+    const f = fixture({ href, auth: false });
+    const result = vm.runInContext(`(${pageActions.probeNotebookContext})`, f.ctx)();
+    assert.equal(typeof result.error, 'string');
+    assert.doesNotMatch(JSON.stringify(result), /person@example/);
+    assert.equal(f.calls.length, 0);
+  }
+});
 
 test('notebook sources are parsed with per-source title, kind, URL and account context', async () => {
   const f = fixture({ data: [['My Notebook', [[['s1'], 'A video', [null, null, null, null, null, ['https://www.youtube.com/watch?v=abcdefghijk', null, 'Channel']]], [['s2'], 'Document', []]]]] });
